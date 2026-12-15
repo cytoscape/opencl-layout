@@ -1,25 +1,26 @@
 package org.cytoscape.opencl.layout;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 
-import org.cytoscape.model.CyNode;
-// import org.cytoscape.opencl.cycl.*;
-//import org.cytoscape.opencl.cycl.CyCL;
-import org.cytoscape.cycl.CyCLBuffer;
 import org.cytoscape.cycl.CyCLDevice;
 import org.cytoscape.cycl.CyCLFactory;
-import org.cytoscape.cycl.CyCLLocalSize;
-import org.cytoscape.cycl.CyCLProgram;
-import org.cytoscape.cycl.CyCLDevice.DeviceTypes;
+import org.cytoscape.model.CyNode;
+import org.cytoscape.opencl.layout.LayoutGraph.Component;
 import org.cytoscape.view.layout.AbstractParallelPartitionLayoutTask;
+import org.cytoscape.view.layout.LayoutEdge;
 import org.cytoscape.view.layout.LayoutNode;
 import org.cytoscape.view.layout.LayoutPartition;
 import org.cytoscape.view.model.CyNetworkView;
 import org.cytoscape.view.model.View;
+import org.cytoscape.view.presentation.property.BasicVisualLexicon;
+import org.cytoscape.work.TaskMonitor;
 import org.cytoscape.work.undo.UndoSupport;
-
 
 /**
  * This class implements the Prefuse force-directed layout algorithm using OpenCL.
@@ -27,459 +28,229 @@ import org.cytoscape.work.undo.UndoSupport;
  * @see <a href="http://prefuse.org">Prefuse web site</a>
  */
 public class CLLayoutTask extends AbstractParallelPartitionLayoutTask 
-{		
-	private volatile Object sync = new Object();
-	
+{
+	private static final long RANDOM_SEED = 123;
+
+	/** Larger components are laid out by themselves, because the kernels for a single component are better for them */
+	private static final int MAX_COMBINED_SIZE = 2000;
+
+	/** The most pairs of nodes to compare at a time, so that the device doesn't stop responding */
+	private static final long MAX_COMBINED_PAIRS = 400_000_000;
+
 	private final CLLayoutContext context;
-	
-	private final CyCLDevice device;
-	private final CyCLProgram program;
+	private final CyCLFactory cycl;
+
+	// These are used by several threads, and are guarded by this lock
+	private final Object sync = new Object();
+	private Map<LayoutPartition, Component> results;
+	private Throwable failure;
 
 	/**
 	 * Creates a new ForceDirectedLayout object.
 	 */
 	public CLLayoutTask(final String displayName, 
-             final CyCLDevice device,
-						 final CyNetworkView networkView, 
-						 final Set<View<CyNode>> nodesToLayOut,
-						 final CLLayoutContext context,
-						 final String attrName, 
-						 final UndoSupport undo) 
+						final CyCLFactory cycl,
+						final CyNetworkView networkView, 
+						final Set<View<CyNode>> nodesToLayOut,
+						final CLLayoutContext context,
+						final String attrName, 
+						final UndoSupport undo) 
 	{
 		super(displayName, context.singlePartition, networkView, nodesToLayOut, attrName, undo);
 
 		this.context = context;
-		this.device = device;
+		this.cycl = cycl;
 
 		edgeWeighter = context.edgeWeighter;
 		edgeWeighter.setWeightAttribute(layoutAttribute);
-		
-    if (device.getType() == DeviceTypes.GPU) {
-      System.out.println("Layout will use GPU " + device.getName() + ".");
-      System.out.println("Max work group size = "+device.getMaxWorkGroupSize()+".");
-      System.out.println("Best block size = "+device.getBestBlockSize()+".");
-      System.out.println("Best warp size = "+device.getBestWarpSize()+".");
-    } else
-      System.out.println("Layout will use CPU " + device.getName() + ".");
-		
-		String[] kernelNames = new String[] 
-				{
-					"Init",
-					"CalcForcesGravity",
-					"PrepareEdgeRepulsion",
-					"CalcForcesEdgeRepulsion",
-					"CalcForcesSpringDrag",
-					"IntegrateRK0",
-					"IntegrateRK1",
-					"IntegrateRK2",
-					"IntegrateRK3",
-					"IntegrateEuler"
-				};
-		
-		CyCLProgram tryProgram;
-		try
-		{
-			tryProgram = device.addProgram("PrefuseLayout", getClass().getResource("/LayoutKernels.cl"), kernelNames, null, false);
-		}
-		catch (Exception exc)
-		{
-			System.out.println("Could not load and compile OpenCL program, cannot do layout.");
-			throw new RuntimeException();
-		}
-		program = tryProgram;
+
+		// The nodes are normally moved back to where their center was, but that would lose the new positions 
+		// if any of the old ones aren't valid.
+		for (View<CyNode> node: this.nodesToLayOut)
+			if (!isFinite(node.getVisualProperty(BasicVisualLexicon.NODE_X_LOCATION)) || 
+				!isFinite(node.getVisualProperty(BasicVisualLexicon.NODE_Y_LOCATION)))
+				recenter = false;
 	}
-	
+
+	private static boolean isFinite(Double value) 
+	{
+		return value != null && Double.isFinite(value);
+	}
+
+	@Override
+	public void doLayout(TaskMonitor taskMonitor) 
+	{
+		super.doLayout(taskMonitor);
+
+		// The superclass only prints exceptions, and then says that the layout finished
+		synchronized (sync) 
+		{
+			if (failure != null)
+				throw new RuntimeException("The OpenCL layout failed, so the nodes weren't moved. " +
+						"You can use the Prefuse Force Directed Layout instead. " + failure.getMessage(), failure);
+		}
+	}
+
+	/** 
+	 * The superclass calls this from several threads. All of the partitions are laid out by the first call, because it's
+	 * much faster to do small ones together, and the device can only be used by one thread at a time. 
+	 */
 	@Override
 	public void layoutPartition(LayoutPartition partition) 
 	{
-		Layouter layouter = new Layouter();
-		layouter.doLayout(partition);
+		Component component;
+		synchronized (sync) 
+		{
+			if (results == null) 
+			{
+				results = new HashMap<>();
+				try 
+				{
+					if (!layoutPartitions(partitionList))
+						results.clear();
+				} 
+				catch (Throwable e) 
+				{
+					logger.error("OpenCL layout failed", e);
+					failure = e;
+					results.clear();
+					cancelled = true; // This stops the superclass from moving the partitions
+				}
+			}
+			component = results.remove(partition);
+		}
+
+		if (component == null || cancelled)
+			return;
+
+		partition.resetNodes(); // reset the nodes so we get the new average location
+		List<LayoutNode> nodes = partition.getNodeList();
+		for (int i = 0; i < nodes.size(); i++) 
+		{
+			LayoutNode node = nodes.get(i);
+			if (!node.isLocked()) 
+			{
+				node.setX(component.x[i]);
+				node.setY(component.y[i]);
+				partition.moveNodeToLocation(node);
+			}
+		}
 	}
-	
+
+	/** @return false if it was cancelled */
+	private boolean layoutPartitions(List<LayoutPartition> partitions) 
+	{
+		CyCLDevice device = cycl.getDevice(); // The preferred one, which can change
+		logger.debug("The OpenCL layout is using " + device.getName());
+
+		List<Component> components = new ArrayList<>();
+		for (LayoutPartition partition: partitions) 
+		{
+			if (cancelled)
+				return false;
+			if (partition.nodeCount() > 1) // The superclass ignores the others
+			{
+				Component component = createComponent(partition);
+				results.put(partition, component);
+				components.add(component);
+			}
+		}
+
+		taskMonitor.setStatusMessage("Moving nodes");
+		List<List<Component>> groups = combine(components);
+		int repulsiveIterations = Math.max(0, context.numIterationsEdgeRepulsive);
+		double iterations = (double)(context.numIterations + repulsiveIterations) * groups.size();
+		for (int i = 0; i < groups.size(); i++) 
+		{
+			int previous = i * (context.numIterations + repulsiveIterations);
+			LayoutGraph graph = new LayoutGraph(groups.get(i), 
+					(float)context.defaultNodeMass, (float)context.defaultSpringCoefficient, (float)context.defaultSpringLength);
+			try (Simulation simulation = new Simulation(device, graph, repulsiveIterations > 0)) 
+			{
+				if (!simulation.run(context.numIterations, repulsiveIterations, 
+									() -> cancelled, done -> taskMonitor.setProgress((previous + done) / iterations)))
+					return false;
+			}
+			graph.updateComponents();
+		}
+		return true;
+	}
+
+	private Component createComponent(LayoutPartition partition) 
+	{
+		partition.calculateEdgeWeights();
+
+		List<LayoutNode> nodes = partition.getNodeList();
+		List<LayoutEdge> edges = partition.getEdgeList();
+		if (context.isDeterministic) 
+		{
+			Collections.sort(nodes);
+			Collections.sort(edges);
+		}
+
+		Map<LayoutNode, Integer> indices = new HashMap<>();
+		float[] x = new float[nodes.size()], y = new float[nodes.size()];
+		for (int i = 0; i < nodes.size(); i++) 
+		{
+			indices.put(nodes.get(i), i);
+			x[i] = (float)nodes.get(i).getX();
+			y[i] = (float)nodes.get(i).getY();
+		}
+
+		// This doesn't use LayoutNode.getNeighbors() because it includes edges that aren't in the list if their weights are
+		// outside of the cutoffs.
+		int[] sources = new int[edges.size()], targets = new int[edges.size()];
+		float[] lengths = new float[edges.size()];
+		for (int i = 0; i < edges.size(); i++) 
+		{
+			LayoutEdge edge = edges.get(i);
+			Integer source = indices.get(edge.getSource()), target = indices.get(edge.getTarget());
+			if (source != null && target != null) // Otherwise it's from node 0 to itself, which is ignored 
+			{
+				sources[i] = source;
+				targets[i] = target;
+			}
+			lengths[i] = (float)(context.defaultSpringLength / edge.getWeight());
+		}
+
+		Component component = new Component(x, y, sources, targets, lengths);
+		Random random = new Random(RANDOM_SEED);
+		if (context.fromScratch)
+			component.setRandomPositions(random);
+		else
+			component.separateNodes(random);
+		return component;
+	}
+
+	/** Groups small components so that they can be laid out at the same time */
+	static List<List<Component>> combine(List<Component> components) 
+	{
+		List<List<Component>> groups = new ArrayList<>();
+		List<Component> group = null;
+		long pairs = 0;
+		for (Component component: components) 
+		{
+			long size = component.size();
+			if (size > MAX_COMBINED_SIZE) 
+			{
+				groups.add(List.of(component));
+				continue;
+			}
+			if (group == null || pairs + size * size > MAX_COMBINED_PAIRS) 
+			{
+				group = new ArrayList<>();
+				groups.add(group);
+				pairs = 0;
+			}
+			group.add(component);
+			pairs += size * size;
+		}
+		return groups;
+	}
+
 	@Override
 	public String toString() 
 	{
 		return CLLayout.ALGORITHM_DISPLAY_NAME;
-	}	
-
-	private class Layouter
-	{	
-		public static final int requiredPadding = 16;
-		
-		// Node data
-		private CyCLBuffer bufferNodePosX;
-		private CyCLBuffer bufferNodePosY;
-		private CyCLBuffer bufferNodeMass;
-		
-		// Edge data for spring forces
-		private CyCLBuffer bufferEdges;
-		private CyCLBuffer bufferEdgeCoeffs;
-		private CyCLBuffer bufferEdgeLengths;
-		private CyCLBuffer bufferEdgeOffsets;
-		private CyCLBuffer bufferEdgeCounts;
-		
-		// Edge data for repulsive edges
-		private CyCLBuffer bufferEdgeUniqueSources;
-		private CyCLBuffer bufferEdgeUniqueTargets;
-		private CyCLBuffer bufferEdgeStartX;
-		private CyCLBuffer bufferEdgeStartY;
-		private CyCLBuffer bufferEdgeTangentX;
-		private CyCLBuffer bufferEdgeTangentY;
-		private CyCLBuffer bufferEdgeCurrentLength;
-		private CyCLBuffer bufferEdgeMassStart;
-		private CyCLBuffer bufferEdgeMassEnd;
-		
-		private CyCLBuffer bufferForce;
-		private CyCLBuffer bufferVelocity;
-	
-		private CyCLBuffer bufferNodeK;
-		private CyCLBuffer bufferNodeL;
-		
-		private boolean buffersInitialized = false;
-	
-		public Layouter()
-		{
-			
-		}
-
-		public void doLayout(LayoutPartition part) 
-		{
-      // System.out.println("Partition " + part.getPartitionNumber() + ": Initializing...");
-
-			synchronized (sync)
-			{
-				long startTime = System.currentTimeMillis();
-				
-				// Init positions to random or their current values
-				if (context.fromScratch)
-				{
-					Random rand = new Random(123);
-					List<LayoutNode> nodeList = part.getNodeList();
-					
-					for (LayoutNode node : nodeList)
-					{
-						node.setX((rand.nextFloat() - 0.5f) * 2f);
-						node.setY((rand.nextFloat() - 0.5f) * 2f);
-					}
-				}
-				
-				// Calculate our edge weights
-				part.calculateEdgeWeights();
-				
-				SlimNetwork slim = new SlimNetwork(part, 
-												   context.isDeterministic, 
-												   (float)context.defaultNodeMass, 
-												   (float)context.defaultSpringCoefficient, 
-												   (float)context.defaultSpringLength, 
-												   edgeWeighter, 
-												   requiredPadding);
-				
-        long time2 = System.currentTimeMillis();
-				initializeBuffers(slim);
-        // System.out.println("Partition " + part.getPartitionNumber() + ": Took "+(System.currentTimeMillis()-time2)+"ms to init buffers");
-        
-				
-				if (taskMonitor != null)
-					taskMonitor.setStatusMessage("Moving partition " + part.getPartitionNumber());
-				
-				// Initialize velocity to 0
-				initializeSimulation(slim);
-
-        long time3 = System.currentTimeMillis();
-        // System.out.println("Partition " + part.getPartitionNumber() + ": Took "+(time3-startTime)+"ms to init");
-				
-				// Perform layout
-				float timestep = 1000f;
-				for (int i = 0; i < context.numIterations && !cancelled; i++) 
-				{
-					// Gradually decrease time step as simulation converges
-					float decrease = (1f - (float)i / (float)context.numIterations);
-					timestep *= decrease;
-					float step = timestep + 50f;
-	
-					advanceSimulation(step, false, slim);
-				}
-		
-				if (context.numIterationsEdgeRepulsive > 0)
-				{
-					initializeSimulation(slim);
-					
-					timestep = 10f;
-					for (int i = 0; i < context.numIterationsEdgeRepulsive && !cancelled; i++) 
-					{
-						// Gradually decrease time step as simulation converges
-						float decrease = (1f - (float)i / (float)context.numIterations);
-						timestep *= decrease;
-						
-						advanceSimulation(0.25f, true, slim);
-					}
-				}
-
-				// Get positions back from CL device
-				getPositions(slim);
-				
-				long stopTime = System.currentTimeMillis();
-				//System.out.println(stopTime - startTime);
-        // System.out.println("Partition " + part.getPartitionNumber() + ": algorithm done in "+(stopTime-startTime)+"ms");
-				
-				// Update positions
-				part.resetNodes(); // reset the nodes so we get the new average location
-				for (LayoutNode ln: part.getNodeList())
-				{
-					if (!ln.isLocked()) 
-					{
-						int id = slim.nodeToIndex.get(ln);
-						ln.setX(slim.nodePosX[id]);
-						ln.setY(slim.nodePosY[id]);
-						part.moveNodeToLocation(ln);
-					}
-				}
-				
-				// Release all CLBuffers
-				freeBuffers();
-        // System.out.println("Partition " + part.getPartitionNumber() + ": done in "+(System.currentTimeMillis()-startTime)+"ms");
-			}
-		}
-	
-		/***
-		 * Allocates memory on GPU and fills it with network data
-		 * @param slim Network data
-		 * @param nodePosX X component of initial node positions
-		 * @param nodePosY Y component of initial node positions
-		 */
-		private void initializeBuffers(SlimNetwork slim)
-		{		
-			// Initialize CLBuffers to hold node and edge information, and copy initial data to them
-			bufferNodePosX = device.createBuffer(slim.nodePosX);
-			bufferNodePosY = device.createBuffer(slim.nodePosY);
-			bufferNodeMass = device.createBuffer(slim.nodeMass);
-			
-			bufferEdges = device.createBuffer(slim.edges);
-			bufferEdgeCoeffs = device.createBuffer(slim.edgeCoeffs);
-			bufferEdgeLengths = device.createBuffer(slim.edgeLengths);
-			bufferEdgeOffsets = device.createBuffer(slim.edgeOffsetsSparse);
-			bufferEdgeCounts = device.createBuffer(slim.edgeCounts);
-			
-			if (context.numIterationsEdgeRepulsive > 0)
-			{
-				bufferEdgeUniqueSources = device.createBuffer(slim.edgeUniqueSources);
-				bufferEdgeUniqueTargets = device.createBuffer(slim.edgeUniqueTargets);
-				// Init all with edgeMass because it has the padded tail set to 0:
-				bufferEdgeStartX = device.createBuffer(slim.edgeMassStart);
-				bufferEdgeStartY = device.createBuffer(slim.edgeMassStart);
-				bufferEdgeTangentX = device.createBuffer(slim.edgeMassStart);
-				bufferEdgeTangentY = device.createBuffer(slim.edgeMassStart);
-				bufferEdgeCurrentLength = device.createBuffer(slim.edgeMassStart);
-				bufferEdgeMassStart = device.createBuffer(slim.edgeMassStart);
-				bufferEdgeMassEnd = device.createBuffer(slim.edgeMassEnd);
-			}
-			
-			bufferForce = device.createBuffer(float.class, slim.numNodesPadded * 2);
-			bufferVelocity = device.createBuffer(float.class, slim.numNodes * 2);
-	
-			bufferNodeK = device.createBuffer(float.class, slim.numNodes * 8);
-			bufferNodeL = device.createBuffer(float.class, slim.numNodes * 6);
-			
-			buffersInitialized = true;
-		}
-	
-		/***
-		 * Releases all memory allocated on GPU
-		 */
-		private void freeBuffers()
-		{
-			if (!buffersInitialized)
-				return;
-			
-			bufferNodePosX.free();
-			bufferNodePosY.free();
-			bufferNodeMass.free();
-			bufferEdges.free();
-			bufferEdgeCoeffs.free();
-			bufferEdgeLengths.free();
-			bufferEdgeOffsets.free();
-			bufferEdgeCounts.free();
-			
-			if (context.numIterationsEdgeRepulsive > 0)
-			{
-				bufferEdgeStartX.free();
-				bufferEdgeStartY.free();
-				bufferEdgeTangentX.free();
-				bufferEdgeTangentY.free();
-				bufferEdgeCurrentLength.free();
-				bufferEdgeMassStart.free();
-				bufferEdgeMassEnd.free();
-			}
-			
-			bufferForce.free();
-			bufferVelocity.free();
-			bufferNodeK.free();
-			bufferNodeL.free();
-	
-			buffersInitialized = false;
-		}
-		
-		/***
-		 * Initializes velocity to 0
-		 * @param slim Network data
-		 */
-		private void initializeSimulation(SlimNetwork slim)
-		{
-			program.getKernel("Init").execute(new long[] { slim.numNodes }, null, bufferVelocity, slim.numNodes);
-		}
-		
-		/***
-		 * Copy node positions from GPU to pre-initialized arrays
-		 * @param nodePosX X component of node positions
-		 * @param nodePosY Y component of node positions
-		 */
-		private void getPositions(SlimNetwork slim)
-		{
-			bufferNodePosX.getFromDevice(slim.nodePosX);
-			bufferNodePosY.getFromDevice(slim.nodePosY);
-		}
-		
-		/**
-		 * Advances the simulation state by the given amount of time 
-		 * using a Runge-Kutta 4th order integration scheme. All data are 
-		 * stored in the CLBuffer objects initialized and populated previously.
-		 * @param timestep Amount of virtual time to be simulated in this step.
-		 */
-		private void advanceSimulation(float timestep, boolean doEdgeRepulsion, SlimNetwork slim)
-		{
-			// Parallelization scheme is different for CPU and GPU kernel versions
-			long[] dimsLocal = new long[]{ device.getBestBlockSize() };
-			long[] dimsGlobal = new long[]{ nextMultipleOf(slim.numNodes, dimsLocal[0]) };
-			
-			calculateForces(doEdgeRepulsion, slim);
-			
-			program.getKernel("IntegrateRK0").execute(dimsGlobal, dimsLocal, 
-						bufferNodePosX, bufferNodePosY, 
-					   	bufferNodeMass, 
-					   	bufferNodeK,
-					   	bufferNodeL,
-					   	bufferVelocity,
-					    bufferForce,
-					    timestep, 
-					    slim.numNodes);
-
-			calculateForces(doEdgeRepulsion, slim);
-			
-			program.getKernel("IntegrateRK1").execute(dimsGlobal, dimsLocal,
-						bufferNodePosX, bufferNodePosY, 
-					   	bufferNodeMass,
-					   	bufferNodeK,
-					   	bufferNodeL,
-					   	bufferVelocity,
-					    bufferForce,
-					    1.0f,
-					    timestep, 
-					    slim.numNodes);
-
-			calculateForces(doEdgeRepulsion, slim);
-			
-			program.getKernel("IntegrateRK2").execute(dimsGlobal, dimsLocal,
-						bufferNodePosX, bufferNodePosY, 
-					   	bufferNodeMass,
-					   	bufferNodeK,
-					   	bufferNodeL,
-					   	bufferVelocity,
-					    bufferForce,
-					    1.0f,
-					    timestep, 
-					    slim.numNodes);
-
-			calculateForces(doEdgeRepulsion, slim);
-			
-			program.getKernel("IntegrateRK3").execute(dimsGlobal, dimsLocal,
-						bufferNodePosX, bufferNodePosY, 
-					   	bufferNodeMass, 
-					   	bufferNodeK,
-					   	bufferNodeL,
-					   	bufferVelocity,
-					    bufferForce,
-					    1.0f,
-					    timestep, 
-					    slim.numNodes);
-		}
-	
-		/**
-		 * Calculates all forces for the current state of the simulation
-		 * and stores them for integration.
-		 */
-		private void calculateForces(boolean doEdgeRepulsion, SlimNetwork slim)
-		{
-				// Parallelization scheme is different for CPU and GPU kernel versions
-				long[] dimsLocalEdgeRepulsion = new long[] { device.getBestBlockSize() };
-				long[] dimsGlobalEdgeRepulsion = new long[] { Math.min(65536, nextMultipleOf(slim.numEdgesUnique, dimsLocalEdgeRepulsion[0])) };
-				long[] dimsLocalGravity = new long[] { device.getBestBlockSize() };
-				long[] dimsGlobalGravity = new long[] { device.getType() == DeviceTypes.GPU ? nextMultipleOf(slim.numNodes, dimsLocalGravity[0]) : slim.numNodesPadded / 2 };
-				long[] dimsLocalSpring = device.getType() == DeviceTypes.GPU ? new long[] { 16, device.getBestBlockSize() / 16 } : new long[] { 1 };
-				long[] dimsGlobalSpring = device.getType() == DeviceTypes.GPU ? new long[]{ 16, nextMultipleOf(slim.numNodes, dimsLocalSpring[1]) } : new long[] { slim.numNodes };
-		
-				if (device.getType() == DeviceTypes.GPU) {
-					program.getKernel("CalcForcesGravity").execute(dimsGlobalGravity, dimsLocalGravity,
-						    device.createLocalSize(dimsLocalGravity[0] * 4), device.createLocalSize(dimsLocalGravity[0] * 4), device.createLocalSize(dimsLocalGravity[0] * 4),
-						    bufferNodePosX, bufferNodePosY,
-						    bufferNodeMass,
-						    bufferForce,
-						    slim.numNodes,
-						    slim.numNodesPadded);
-        } else
-					program.getKernel("CalcForcesGravity").execute(dimsGlobalGravity, dimsLocalGravity,
-						    bufferNodePosX, bufferNodePosY,
-						    bufferNodeMass,
-						    bufferForce,
-						    slim.numNodesPadded / 2);
-				
-				if (doEdgeRepulsion)
-				{
-					program.getKernel("PrepareEdgeRepulsion").execute(dimsGlobalEdgeRepulsion, dimsLocalEdgeRepulsion,
-										bufferNodePosX, bufferNodePosY,
-										bufferEdgeUniqueSources, bufferEdgeUniqueTargets,
-										bufferEdgeStartX, bufferEdgeStartY,
-										bufferEdgeTangentX, bufferEdgeTangentY,
-										bufferEdgeCurrentLength,
-										slim.numEdgesUnique);
-					
-					program.getKernel("CalcForcesEdgeRepulsion").execute(dimsGlobalGravity, dimsLocalGravity,
-										device.createLocalSize(dimsLocalGravity[0] * 4), device.createLocalSize(dimsLocalGravity[0] * 4),	// position
-										device.createLocalSize(dimsLocalGravity[0] * 4), device.createLocalSize(dimsLocalGravity[0] * 4),	// tangent
-										device.createLocalSize(dimsLocalGravity[0] * 4),												// length
-										device.createLocalSize(dimsLocalGravity[0] * 4), device.createLocalSize(dimsLocalGravity[0] * 4),	// mass
-										bufferNodePosX, bufferNodePosY,
-										bufferNodeMass,
-										bufferEdgeStartX, bufferEdgeStartY,
-										bufferEdgeTangentX, bufferEdgeTangentY,
-										bufferEdgeCurrentLength, 
-										bufferEdgeMassStart, bufferEdgeMassEnd,
-										bufferForce,
-										slim.numNodes,
-										slim.numEdgesUniquePadded);
-				}
-				
-				if (device.getType() == DeviceTypes.GPU)
-					program.getKernel("CalcForcesSpringDrag").execute(dimsGlobalSpring, dimsLocalSpring,
-									    device.createLocalSize(dimsLocalSpring[0] * dimsLocalSpring[1] * 2 * 4),
-									    bufferNodePosX, bufferNodePosY, 
-									    bufferEdges, bufferEdgeOffsets, bufferEdgeCounts,
-									    bufferEdgeCoeffs, bufferEdgeLengths, 
-									    bufferVelocity, 
-									    bufferForce, 
-									    slim.numNodes);
-				else
-					program.getKernel("CalcForcesSpringDrag").execute(dimsGlobalSpring, dimsLocalSpring,
-									    bufferNodePosX, bufferNodePosY, 
-									    bufferEdges, bufferEdgeOffsets, bufferEdgeCounts,
-									    bufferEdgeCoeffs, bufferEdgeLengths, 
-									    bufferVelocity, 
-									    bufferForce, 
-									    slim.numNodes);
-		}
-		
-		private long nextMultipleOf(long n, long multipleOf)
-		{
-			return (n + multipleOf - 1) / multipleOf * multipleOf;
-		}
 	}
 }

@@ -4,7 +4,6 @@ import static org.cytoscape.work.ServiceProperties.*;
 
 import java.util.Properties;
 
-import org.cytoscape.cycl.CyCLDevice;
 import org.cytoscape.cycl.CyCLFactory;
 import org.cytoscape.service.util.AbstractCyActivator;
 import org.cytoscape.view.layout.CyLayoutAlgorithm;
@@ -24,33 +23,29 @@ public class CyActivator extends AbstractCyActivator {
 			(cycl, props) -> {}, 
 			CyCLFactory.class);
 	}
-	
-	
+
 	private void initialize(BundleContext bc, CyCLFactory cycl) {
 		new Thread(() -> {
 			try {
 				// Don't initialize if there are no OpenCL devices.
-        if (!cycl.isInitialized()) {
+				if (!cycl.isInitialized()) {
 					logger.error("OpenCL did not initialize. Cannot register '" + CLLayout.ALGORITHM_DISPLAY_NAME + "'.");
 					return;
-        }
+				}
+				cycl.getDevice(); // This throws an exception if there isn't one
 
-        CyCLDevice device = cycl.getDevice(); // Get the best device
-				
 				UndoSupport undo = getService(bc, UndoSupport.class);
+				CLLayout forceDirectedCLLayout = new CLLayout(undo, cycl);
 
-				CLLayout forceDirectedCLLayout = new CLLayout(undo, device);
-
-		        Properties forceDirectedCLLayoutProps = new Properties();
-		        forceDirectedCLLayoutProps.setProperty(PREFERRED_MENU, "Layout.Cytoscape Layouts");
-		        forceDirectedCLLayoutProps.setProperty("preferredTaskManager", "menu");
-		        forceDirectedCLLayoutProps.setProperty(TITLE, forceDirectedCLLayout.toString());
-		        forceDirectedCLLayoutProps.setProperty(MENU_GRAVITY, "10.5");
+				Properties forceDirectedCLLayoutProps = new Properties();
+				forceDirectedCLLayoutProps.setProperty(PREFERRED_MENU, "Layout.Cytoscape Layouts");
+				forceDirectedCLLayoutProps.setProperty("preferredTaskManager", "menu");
+				forceDirectedCLLayoutProps.setProperty(TITLE, forceDirectedCLLayout.toString());
+				forceDirectedCLLayoutProps.setProperty(MENU_GRAVITY, "10.5");
 				registerService(bc, forceDirectedCLLayout, CyLayoutAlgorithm.class, forceDirectedCLLayoutProps);
 			} catch (Exception e) {
-				e.printStackTrace();
+				logger.error("Cannot register '" + CLLayout.ALGORITHM_DISPLAY_NAME + "'.", e);
 			}
-		}).start();
+		}, "OpenCL layout initialization").start();
 	}
 }
-

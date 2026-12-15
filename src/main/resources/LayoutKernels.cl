@@ -178,6 +178,32 @@ __kernel void CalcForcesGravity(__global float8* nodePosX, __global float8* node
 }
 #endif
 
+// Calculates gravity for several separate components. Each node is only affected by the ones from
+// componentStart to componentEnd.
+__kernel void CalcForcesGravityComponents(__global const float* nodePosX, __global const float* nodePosY,
+                                          __global const float* nodeMass,
+                                          __global const int* componentStart, __global const int* componentEnd,
+                                          __global float2* nodeForce,
+                                          int n)
+{
+    int id1 = get_global_id(0);
+    if (id1 >= n)
+        return;
+
+    float posX = nodePosX[id1], posY = nodePosY[id1];
+    float forceX = 0.0f, forceY = 0.0f;
+    int end = componentEnd[id1];
+    for (int id2 = componentStart[id1]; id2 < end; id2++)
+    {
+        float diffX = posX - nodePosX[id2], diffY = posY - nodePosY[id2];
+        float dist = rsqrt(diffX * diffX + diffY * diffY + 1e-6f);
+        float v = nodeMass[id2] * dist * dist * dist;
+        forceX = fma(diffX, v, forceX);
+        forceY = fma(diffY, v, forceY);
+    }
+    nodeForce[id1] = (float2)(forceX, forceY) * nodeMass[id1];
+}
+
 __kernel void PrepareEdgeRepulsion(__global float* nodePosX, __global float* nodePosY,
                                    __global unsigned int* edgeSource, __global unsigned int* edgeTarget,
                                    __global float* edgeStartX, __global float* edgeStartY,
@@ -197,7 +223,8 @@ __kernel void PrepareEdgeRepulsion(__global float* nodePosX, __global float* nod
         float2 tangent = (float2)(targetPos.x - sourcePos.x, targetPos.y - sourcePos.y);
         float length = hypot(tangent.x, tangent.y);
         edgeLength[id] = length;
-        length = 1.0f / length;
+        // There's no direction if the nodes are at the same position
+        length = length > 0.0f ? 1.0f / length : 0.0f;
         tangent = (float2)(tangent.x * length, tangent.y * length);
         edgeTangX[id] = tangent.x;
         edgeTangY[id] = tangent.y;
@@ -230,6 +257,34 @@ static float2 calcEdgeRepulsion (float2 pos1, float mass1, float2 edgePos, float
     return (float2)(fma(diff.x, v, force.x), fma(diff.y, v, force.y));
 }
 
+// Calculates edge repulsion for one or more separate components. Each node is only affected by the edges from
+// componentEdgeStart to componentEdgeEnd.
+__kernel void CalcForcesEdgeRepulsionComponents(__global const float* nodePosX, __global const float* nodePosY,
+                                                __global const float* nodeMass,
+                                                __global const float* edgeStartX, __global const float* edgeStartY,
+                                                __global const float* edgeTangX, __global const float* edgeTangY,
+                                                __global const float* edgeLength,
+                                                __global const float* edgeMassStart, __global const float* edgeMassEnd,
+                                                __global const int* componentEdgeStart, __global const int* componentEdgeEnd,
+                                                __global float2* nodeForce,
+                                                int n)
+{
+    int id = get_global_id(0);
+    if (id >= n)
+        return;
+
+    float2 pos = (float2)(nodePosX[id], nodePosY[id]);
+    float mass = nodeMass[id];
+    float2 force = (float2)(0.0f, 0.0f);
+    int end = componentEdgeEnd[id];
+    for (int e = componentEdgeStart[id]; e < end; e++)
+        force = calcEdgeRepulsion(pos, mass, (float2)(edgeStartX[e], edgeStartY[e]), (float2)(edgeTangX[e], edgeTangY[e]),
+                                  edgeLength[e] + 1e-10f, (float2)(edgeMassStart[e], edgeMassEnd[e]), force);
+    nodeForce[id] += force;
+}
+
+// This is only for GPUs, because the local size needs to be a multiple of 16.
+#ifdef CYCL_GPU
 #define START(i) (float2)(s_startX[i], s_startY[i])
 #define TANGENT(i) (float2)(s_tangX[i], s_tangY[i])
 #define LENGTH(i) s_length[i]
@@ -338,6 +393,10 @@ __kernel void CalcForcesEdgeRepulsion(__local float* s_startX, __local float* s_
     if (id1 < n)
         nodeForce[id1] += force;
 }
+
+#else
+__kernel void CalcForcesEdgeRepulsion() {}
+#endif
 
 // Groups of 16 threads work together to compute the overall spring
 // force for one node, reduce their individual values to one and let
@@ -578,34 +637,3 @@ __kernel void IntegrateRK3(__global float* nodePosX, __global float* nodePosY,
 
 		nodeVelocity[id] += v;
 }
-
-__kernel void IntegrateEuler(__global float* nodePosX, __global float* nodePosY,
-                             __global float* nodeMass,
-                             __global float2* nodeVelocity,
-                             __global float2* nodeForce,
-                             float maxVelocity,
-                             float timestep,
-                             int n)
-{
-    int id = get_global_id(0);
-    if (id >= n)
-        return;
-
-		float2 pos = (float2)(nodePosX[id], nodePosY[id]);
-		float m = nodeMass[id];
-		float2 v = nodeVelocity[id];
-		float2 f = nodeForce[id];
-
-		pos += v * timestep;
-
-		v += f / m * timestep;
-		float vmagn = length(v);
-		if (vmagn > maxVelocity)
-				v *= maxVelocity / vmagn;
-
-		nodePosX[id] = pos.x;
-		nodePosY[id] = pos.y;
-		nodeVelocity[id] = v;
-}
-
-
